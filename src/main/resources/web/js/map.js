@@ -422,14 +422,11 @@
         document.getElementById('player-count-display').textContent = `Players: ${count}`;
         updatePlayerList();
 
-        // On first load, if exactly 1 player online, center map on them
-        if (!initialPositionSet && count === 1) {
+        // On first load, center map on first player in list
+        if (!initialPositionSet && count > 0) {
             const player = players[0];
             const pos = worldToLatLng(player.x, player.z);
             map.setView(pos, 0);
-            initialPositionSet = true;
-        } else if (!initialPositionSet && count > 0) {
-            // Multiple players - just mark as set, keep default position
             initialPositionSet = true;
         }
     }
