@@ -7,12 +7,10 @@ import com.hypixel.hytale.server.core.universe.world.World;
 import com.hypixel.hytale.server.core.universe.world.storage.ChunkStore;
 import com.hypixel.hytale.server.core.universe.world.storage.IChunkLoader;
 import com.hypixel.hytale.server.core.universe.world.worldmap.WorldMapManager;
-import com.hypixel.hytale.server.core.universe.PlayerRef;
-import com.hypixel.hytale.math.vector.Transform;
-import com.hypixel.hytale.math.vector.Vector3d;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Semaphore;
 
 public class TileManager {
@@ -23,10 +21,14 @@ public class TileManager {
     private final ConcurrentHashMap<String, CompletableFuture<PngEncoder.TileData>> pendingPixelRequests;
     private final ConcurrentHashMap<String, CachedChunkIndexes> chunkIndexCache;
     private final ConcurrentHashMap<String, PngEncoder.TileData> pixelCache;
+    private final ConcurrentLinkedDeque<String> pixelCacheOrder;  // LRU tracking for pixelCache
     private CompositeTileGenerator compositeTileGenerator;
-    private static final int MAX_PIXEL_CACHE = 512;
+    // Increased from 512 to 2048 to prevent cache thrashing at negative zoom levels
+    // (A single zoom -4 tile requires 256 base tile pixels)
+    private static final int MAX_PIXEL_CACHE = 2048;
     // Limit concurrent tile generations to prevent CPU spikes
-    private static final int MAX_CONCURRENT_GENERATIONS = 4;
+    // Increased from 4 to 16 for faster composite tile generation at negative zoom levels
+    private static final int MAX_CONCURRENT_GENERATIONS = 16;
     private final Semaphore generationSemaphore = new Semaphore(MAX_CONCURRENT_GENERATIONS);
     // Empty tiles are ~270 bytes, real tiles are 10KB+
     private static final int EMPTY_TILE_THRESHOLD = 500;
@@ -39,6 +41,7 @@ public class TileManager {
         this.pendingPixelRequests = new ConcurrentHashMap<>();
         this.chunkIndexCache = new ConcurrentHashMap<>();
         this.pixelCache = new ConcurrentHashMap<>();
+        this.pixelCacheOrder = new ConcurrentLinkedDeque<>();
         this.compositeTileGenerator = new CompositeTileGenerator(plugin, this);
     }
 
@@ -178,10 +181,14 @@ public class TileManager {
      */
     public CompletableFuture<PngEncoder.TileData> getBaseTileWithPixels(String worldName, int tileX, int tileZ) {
         String cacheKey = TileCache.createKey(worldName, 0, tileX, tileZ);
+        int tileSize = this.plugin.getConfig().getTileSize();
 
         // 1. Check pixel cache
         PngEncoder.TileData cached = this.pixelCache.get(cacheKey);
         if (cached != null) {
+            // Update LRU order
+            this.pixelCacheOrder.remove(cacheKey);
+            this.pixelCacheOrder.addLast(cacheKey);
             return CompletableFuture.completedFuture(cached);
         }
 
@@ -191,17 +198,33 @@ public class TileManager {
             return pending;
         }
 
-        // 3. Generate with pixels
+        // 3. Check disk cache and decode PNG to pixels (faster than regenerating)
+        if (this.plugin.getConfig().isUseDiskCache()) {
+            byte[] diskCached = this.diskCache.get(worldName, 0, tileX, tileZ);
+            if (diskCached != null && diskCached.length > EMPTY_TILE_THRESHOLD) {
+                try {
+                    int[] pixels = PngDecoder.decode(diskCached, tileSize);
+                    if (pixels != null) {
+                        PngEncoder.TileData tileData = new PngEncoder.TileData(diskCached, pixels, tileSize);
+                        // Cache the pixels for future compositing with LRU eviction
+                        this.addToPixelCache(cacheKey, tileData);
+                        return CompletableFuture.completedFuture(tileData);
+                    }
+                } catch (Exception e) {
+                    // Failed to decode, will regenerate
+                }
+            }
+        }
+
+        // 4. Generate with pixels
         CompletableFuture<PngEncoder.TileData> future = this.generateTileWithPixels(worldName, tileX, tileZ);
         this.pendingPixelRequests.put(cacheKey, future);
         future.whenComplete((data, ex) -> {
             this.pendingPixelRequests.remove(cacheKey);
             // Don't cache empty tiles - they should regenerate when chunk gets explored
             if (data != null && !data.isEmpty() && data.pngBytes.length > EMPTY_TILE_THRESHOLD && ex == null) {
-                // Cache pixels for compositing, evict if too many
-                if (this.pixelCache.size() < MAX_PIXEL_CACHE) {
-                    this.pixelCache.put(cacheKey, data);
-                }
+                // Cache pixels for compositing with LRU eviction
+                this.addToPixelCache(cacheKey, data);
                 // Also cache PNG bytes
                 this.memoryCache.put(cacheKey, data.pngBytes);
                 if (this.plugin.getConfig().isUseDiskCache()) {
@@ -252,58 +275,27 @@ public class TileManager {
                 .whenComplete((result, ex) -> this.generationSemaphore.release());
     }
 
+    /**
+     * Thread-safe check if any players are near a chunk.
+     * Uses cached player positions from PlayerTracker (updated on world threads).
+     */
     private boolean arePlayersNearby(World world, int tileX, int tileZ) {
         int radius = this.plugin.getConfig().getTileRefreshRadius();
-
-        for (PlayerRef playerRef : world.getPlayerRefs()) {
-            try {
-                Transform transform = playerRef.getTransform();
-                if (transform == null) continue;
-
-                Vector3d pos = transform.getPosition();
-                int playerChunkX = ChunkUtil.chunkCoordinate((int) pos.x);
-                int playerChunkZ = ChunkUtil.chunkCoordinate((int) pos.z);
-
-                int dx = Math.abs(playerChunkX - tileX);
-                int dz = Math.abs(playerChunkZ - tileZ);
-
-                if (dx <= radius && dz <= radius) {
-                    return true;
-                }
-            } catch (Exception e) {
-                // Skip this player
-            }
-        }
-        return false;
+        // Use thread-safe cached player positions instead of accessing ECS directly
+        return this.plugin.getPlayerTracker().isPlayerNearChunk(world.getName(), tileX, tileZ, radius);
     }
 
     /**
-     * Check if any players are within the area covered by a composite tile.
+     * Thread-safe check if any players are within a tile area.
+     * Uses cached player positions from PlayerTracker (updated on world threads).
      */
     private boolean arePlayersInArea(World world, int baseChunkX, int baseChunkZ, int chunksPerAxis) {
         int radius = this.plugin.getConfig().getTileRefreshRadius();
-
-        for (PlayerRef playerRef : world.getPlayerRefs()) {
-            try {
-                Transform transform = playerRef.getTransform();
-                if (transform == null) continue;
-
-                Vector3d pos = transform.getPosition();
-                int playerChunkX = ChunkUtil.chunkCoordinate((int) pos.x);
-                int playerChunkZ = ChunkUtil.chunkCoordinate((int) pos.z);
-
-                // Check if player is within the area (with buffer for refresh radius)
-                if (playerChunkX >= baseChunkX - radius &&
-                    playerChunkX < baseChunkX + chunksPerAxis + radius &&
-                    playerChunkZ >= baseChunkZ - radius &&
-                    playerChunkZ < baseChunkZ + chunksPerAxis + radius) {
-                    return true;
-                }
-            } catch (Exception e) {
-                // Skip this player
-            }
-        }
-        return false;
+        int maxChunkX = baseChunkX + chunksPerAxis - 1;
+        int maxChunkZ = baseChunkZ + chunksPerAxis - 1;
+        // Use thread-safe cached player positions instead of accessing ECS directly
+        return this.plugin.getPlayerTracker().isPlayerInArea(
+            world.getName(), baseChunkX, baseChunkZ, maxChunkX, maxChunkZ, radius);
     }
 
     private CompletableFuture<byte[]> generateTile(String worldName, int zoom, int tileX, int tileZ) {
@@ -357,6 +349,65 @@ public class TileManager {
         }
     }
 
+    /**
+     * Check if any chunks in the given area are explored.
+     * Used for early bail-out on composite tiles over unexplored areas.
+     */
+    public boolean hasAnyExploredChunks(String worldName, int baseChunkX, int baseChunkZ, int chunksPerAxis) {
+        if (!this.plugin.getConfig().isRenderExploredChunksOnly()) {
+            return true; // If we're not filtering, assume there's content
+        }
+
+        World world = Universe.get().getWorld(worldName);
+        if (world == null) {
+            return false;
+        }
+
+        try {
+            LongSet indexes = this.getCachedChunkIndexes(world);
+            if (indexes == null) {
+                return true; // Fail open
+            }
+
+            // Quick sampling - check corners and center first
+            int[][] samplePoints = {
+                {0, 0}, // top-left
+                {chunksPerAxis - 1, 0}, // top-right
+                {0, chunksPerAxis - 1}, // bottom-left
+                {chunksPerAxis - 1, chunksPerAxis - 1}, // bottom-right
+                {chunksPerAxis / 2, chunksPerAxis / 2} // center
+            };
+
+            for (int[] point : samplePoints) {
+                long idx = ChunkUtil.indexChunk(baseChunkX + point[0], baseChunkZ + point[1]);
+                if (indexes.contains(idx)) {
+                    return true;
+                }
+            }
+
+            // If samples show nothing, do a full scan (but this is rare)
+            for (int dz = 0; dz < chunksPerAxis; dz++) {
+                for (int dx = 0; dx < chunksPerAxis; dx++) {
+                    long idx = ChunkUtil.indexChunk(baseChunkX + dx, baseChunkZ + dz);
+                    if (indexes.contains(idx)) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        } catch (Exception e) {
+            return true; // Fail open
+        }
+    }
+
+    /**
+     * Gets cached chunk indexes for a world.
+     * Note: loader.getIndexes() reads chunk metadata (which chunks exist on disk),
+     * not ECS entity data. This is considered safe from any thread as it's
+     * read-only metadata access, not component data access.
+     * Results are cached to minimize calls.
+     */
     private LongSet getCachedChunkIndexes(World world) {
         String worldName = world.getName();
         CachedChunkIndexes cached = this.chunkIndexCache.get(worldName);
@@ -366,7 +417,7 @@ public class TileManager {
             return cached.indexes;
         }
 
-        // Refresh the cache
+        // Refresh the cache - reads chunk metadata, not ECS components
         try {
             ChunkStore chunkStore = world.getChunkStore();
             IChunkLoader loader = chunkStore.getLoader();
@@ -424,6 +475,7 @@ public class TileManager {
     public void clearCache() {
         this.memoryCache.clear();
         this.pixelCache.clear();
+        this.pixelCacheOrder.clear();
         this.diskCache.clear();
         this.chunkIndexCache.clear();
     }
@@ -431,10 +483,66 @@ public class TileManager {
     public void clearMemoryCache() {
         this.memoryCache.clear();
         this.pixelCache.clear();
+        this.pixelCacheOrder.clear();
+    }
+
+    /**
+     * Adds to pixel cache with LRU eviction to prevent unbounded growth.
+     */
+    private void addToPixelCache(String key, PngEncoder.TileData data) {
+        if (this.pixelCache.putIfAbsent(key, data) == null) {
+            this.pixelCacheOrder.addLast(key);
+            // Evict oldest entries if over capacity
+            while (this.pixelCache.size() > MAX_PIXEL_CACHE) {
+                String oldest = this.pixelCacheOrder.pollFirst();
+                if (oldest != null) {
+                    this.pixelCache.remove(oldest);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     public void shutdown() {
         this.diskCache.shutdown();
+    }
+
+    /**
+     * Cleans up caches for worlds that no longer exist.
+     * Should be called periodically to prevent memory leaks from unloaded worlds.
+     */
+    public void cleanupStaleWorldCaches() {
+        java.util.Set<String> activeWorlds = new java.util.HashSet<>();
+        for (World world : Universe.get().getWorlds().values()) {
+            activeWorlds.add(world.getName());
+        }
+
+        // Clean chunkIndexCache
+        this.chunkIndexCache.keySet().removeIf(worldName -> !activeWorlds.contains(worldName));
+
+        // Clean pixelCache entries for removed worlds
+        this.pixelCache.keySet().removeIf(key -> {
+            String worldName = key.split("/")[0];
+            return !activeWorlds.contains(worldName);
+        });
+
+        // Clean memoryCache entries for removed worlds
+        // Note: TileCache doesn't expose keys, so we rely on LRU eviction
+    }
+
+    /**
+     * Clears all caches for a specific world.
+     */
+    public void clearWorldCaches(String worldName) {
+        this.chunkIndexCache.remove(worldName);
+
+        // Remove pixel cache entries for this world
+        this.pixelCache.keySet().removeIf(key -> key.startsWith(worldName + "/"));
+        this.pixelCacheOrder.removeIf(key -> key.startsWith(worldName + "/"));
+
+        // Clear disk cache for this world
+        this.diskCache.clearWorld(worldName);
     }
 
     public int getMemoryCacheSize() {
